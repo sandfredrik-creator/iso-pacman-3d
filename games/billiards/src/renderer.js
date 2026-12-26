@@ -28,41 +28,68 @@ import {
   createPoolHallEnvMap,
 } from './textures.js';
 
-// Top-down isometric orthographic camera presets (C key cycles)
+// Spherical 3D isometric orthographic camera presets (C key cycles; manual orbit/zoom works from any angle)
 export const CAMERA_MODES = [
   {
     name: 'ISOMETRIC',
-    // Elevated top-down isometric view: crisp 3D depth on mahogany rails & pockets with crystal-clear shot geometry
-    pos: new THREE.Vector3(0.42, 4.15, 2.35),
-    target: new THREE.Vector3(0, -0.02, -0.06),
-    extentX: 1.76,
-    extentY: 1.12,
+    yaw: 0.177,      // ~10 deg gentle isometric offset
+    pitch: 1.048,    // ~60 deg elevated 3/4 view
+    zoom: 1.0,
+    panX: 0,
+    panZ: -0.06,
   },
   {
     name: 'PARLOR ISO',
-    // Classic 3/4 diagonal isometric parlor angle, framed cleanly below the scoreboard
-    pos: new THREE.Vector3(-1.75, 3.80, 2.45),
-    target: new THREE.Vector3(-0.04, -0.02, -0.10),
-    extentX: 1.98,
-    extentY: 1.36,
+    yaw: -0.62,      // Classic 3/4 diagonal parlor angle
+    pitch: 0.90,     // ~52 deg
+    zoom: 0.90,
+    panX: -0.04,
+    panZ: -0.10,
+  },
+  {
+    name: 'CUE VIEW',
+    yaw: -Math.PI / 2,
+    pitch: 0.44,     // ~25 deg low 3D sightline behind the cue stick
+    zoom: 1.32,
+    panX: 0,
+    panZ: 0,
+    followCue: true,
   },
   {
     name: 'OVERHEAD',
-    // Pure top-down orthographic view for surgical cut precision
-    pos: new THREE.Vector3(0.0, 5.2, 0.001),
-    target: new THREE.Vector3(0, 0, -0.05),
-    extentX: 1.66,
-    extentY: 1.00,
+    yaw: 0,
+    pitch: 1.562,    // ~89.5 deg surgical top-down view
+    zoom: 1.08,
+    panX: 0,
+    panZ: -0.05,
   },
 ];
+
+const BASE_EXTENT_X = 1.76;
+const BASE_EXTENT_Y = 1.12;
+const ORBIT_RADIUS = 6.0;
+const MIN_PITCH = 0.30;  // ~17 deg low table-level inspection
+const MAX_PITCH = 1.562; // ~89.5 deg overhead (avoids gimbal lock)
+const MIN_ZOOM = 0.70;
+const MAX_ZOOM = 2.85;
+
+function shortestAngleDelta(from, to) {
+  let d = to - from;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return d;
+}
 
 export class BilliardsRenderer {
   constructor(canvas) {
     this.canvas = canvas;
     this.cameraModeIndex = 0;
+    this.isFreeCamera = false;
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x0f0b09);
+    // Subtle dark parlor atmospheric falloff so low-angle 3D orbits fade smoothly at floor edges
+    this.scene.fog = new THREE.FogExp2(0x0f0b09, 0.042);
 
     this.renderer = new THREE.WebGLRenderer({
       canvas,
@@ -79,12 +106,21 @@ export class BilliardsRenderer {
     this.envMap = createPoolHallEnvMap(this.renderer);
     this.scene.environment = this.envMap;
 
-    // Orthographic camera for true isometric parallel projection (zero perspective distortion)
-    this.camera = new THREE.OrthographicCamera(-2, 2, 1.2, -1.2, 0.1, 25);
-    this.currentCamPos = CAMERA_MODES[0].pos.clone();
-    this.currentCamTarget = CAMERA_MODES[0].target.clone();
-    this.currentExtentX = CAMERA_MODES[0].extentX;
-    this.currentExtentY = CAMERA_MODES[0].extentY;
+    // Orthographic camera with full 3D spherical orbit, tilt, pan & zoom
+    this.camera = new THREE.OrthographicCamera(-2, 2, 1.2, -1.2, 0.1, 30);
+
+    const p0 = CAMERA_MODES[0];
+    this.targetYaw = p0.yaw;
+    this.targetPitch = p0.pitch;
+    this.targetZoom = p0.zoom;
+    this.targetPanX = p0.panX;
+    this.targetPanZ = p0.panZ;
+
+    this.currentYaw = p0.yaw;
+    this.currentPitch = p0.pitch;
+    this.currentZoom = p0.zoom;
+    this.currentPanX = p0.panX;
+    this.currentPanZ = p0.panZ;
 
     // Raycaster & horizontal slate plane for exact mouse/touch -> table world-space mapping
     this.raycaster = new THREE.Raycaster();
@@ -147,12 +183,13 @@ export class BilliardsRenderer {
 
   _buildParlorRoom() {
     const floorTex = createParlorFloorTexture();
+    floorTex.repeat.set(8, 8);
     const floorMat = new THREE.MeshStandardMaterial({
       map: floorTex,
       roughness: 0.78,
       metalness: 0.05,
     });
-    const floor = new THREE.Mesh(new THREE.PlaneGeometry(14, 14), floorMat);
+    const floor = new THREE.Mesh(new THREE.PlaneGeometry(24, 24), floorMat);
     floor.rotation.x = -Math.PI / 2;
     floor.position.y = -SLATE_THICKNESS - APRON_HEIGHT - 0.36;
     floor.receiveShadow = true;
@@ -844,13 +881,77 @@ export class BilliardsRenderer {
     this.spawnChalkPuff(cueX, cueZ, dirX, dirZ, power01);
   }
 
+  _applyPreset(index) {
+    const p = CAMERA_MODES[index] || CAMERA_MODES[0];
+    this.isFreeCamera = false;
+    this.targetYaw = p.yaw;
+    this.targetPitch = p.pitch;
+    this.targetZoom = p.zoom;
+    this.targetPanX = p.panX;
+    this.targetPanZ = p.panZ;
+    return p.name;
+  }
+
   cycleCamera() {
-    this.cameraModeIndex = (this.cameraModeIndex + 1) % CAMERA_MODES.length;
-    return CAMERA_MODES[this.cameraModeIndex].name;
+    if (this.isFreeCamera) {
+      // Returning from free orbit snaps cleanly to next preset
+      this.cameraModeIndex = (this.cameraModeIndex + 1) % CAMERA_MODES.length;
+    } else {
+      this.cameraModeIndex = (this.cameraModeIndex + 1) % CAMERA_MODES.length;
+    }
+    return this._applyPreset(this.cameraModeIndex);
+  }
+
+  resetCamera() {
+    this.cameraModeIndex = 0;
+    return this._applyPreset(0);
   }
 
   getCameraModeName() {
-    return CAMERA_MODES[this.cameraModeIndex].name;
+    return this.isFreeCamera ? 'FREE 3D' : CAMERA_MODES[this.cameraModeIndex].name;
+  }
+
+  getZoomPercent() {
+    return Math.round(this.targetZoom * 100);
+  }
+
+  orbitBy(deltaYaw, deltaPitch) {
+    if (!this.isFreeCamera) {
+      this.isFreeCamera = true;
+    }
+    this.targetYaw += deltaYaw;
+    this.targetPitch = Math.max(MIN_PITCH, Math.min(MAX_PITCH, this.targetPitch + deltaPitch));
+  }
+
+  zoomBy(factor) {
+    if (!Number.isFinite(factor) || factor <= 0) return;
+    this.targetZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, this.targetZoom * factor));
+    // Auto-recenter pan gently when zooming all the way back out
+    if (this.targetZoom <= 1.05) {
+      const pullBack = Math.min(1, (1.05 - this.targetZoom) / 0.35);
+      this.targetPanX *= (1 - pullBack * 0.25);
+      this.targetPanZ = THREE.MathUtils.lerp(this.targetPanZ, -0.06, pullBack * 0.25);
+    }
+  }
+
+  // Pan table target smoothly along camera's current horizontal screen right/forward axes
+  panByScreen(dxPx, dyPx) {
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    if (!this.isFreeCamera) this.isFreeCamera = true;
+
+    const frustumW = this.camera.right - this.camera.left;
+    const frustumH = this.camera.top - this.camera.bottom;
+    const worldDx = -(dxPx / rect.width) * frustumW;
+    const worldDy = (dyPx / rect.height) * frustumH;
+
+    // Camera horizontal right = (cos(yaw), 0, -sin(yaw)); forward on table = (-sin(yaw), 0, -cos(yaw))
+    const sinY = Math.sin(this.currentYaw);
+    const cosY = Math.cos(this.currentYaw);
+    const pitchScale = 1 / Math.max(0.35, Math.sin(this.currentPitch));
+
+    this.targetPanX = Math.max(-1.25, Math.min(1.25, this.targetPanX + worldDx * cosY - worldDy * sinY * pitchScale));
+    this.targetPanZ = Math.max(-0.72, Math.min(0.72, this.targetPanZ - worldDx * sinY - worldDy * cosY * pitchScale));
   }
 
   resize() {
@@ -864,8 +965,11 @@ export class BilliardsRenderer {
 
   _updateCameraFrustum() {
     const aspect = this.aspect || 16 / 9;
-    let halfW = this.currentExtentX;
-    let halfH = this.currentExtentY;
+    const invZoom = 1 / Math.max(MIN_ZOOM, this.currentZoom);
+    // Slightly widen base framing when camera is rotated diagonally around the 2:1 table
+    const diagFactor = 1 + 0.14 * Math.abs(Math.sin(this.currentYaw * 2));
+    let halfW = BASE_EXTENT_X * diagFactor * invZoom;
+    let halfH = BASE_EXTENT_Y * diagFactor * invZoom;
 
     // Preserve full table framing on both ultrawide and narrow/portrait screens
     if (aspect > halfW / halfH) {
@@ -909,16 +1013,32 @@ export class BilliardsRenderer {
       bihValid,
     } = state;
 
-    // 1. Smoothly interpolate camera mode transitions
-    const preset = CAMERA_MODES[this.cameraModeIndex];
-    const camLerp = Math.min(1, dt * 7.5);
-    this.currentCamPos.lerp(preset.pos, camLerp);
-    this.currentCamTarget.lerp(preset.target, camLerp);
-    this.currentExtentX = THREE.MathUtils.lerp(this.currentExtentX, preset.extentX, camLerp);
-    this.currentExtentY = THREE.MathUtils.lerp(this.currentExtentY, preset.extentY, camLerp);
+    // 1. Update CUE VIEW auto-alignment behind the cue stick when active and not manually overridden
+    const activePreset = CAMERA_MODES[this.cameraModeIndex];
+    const cueBall = balls[0];
+    if (!this.isFreeCamera && activePreset?.followCue && cueBall && !cueBall.pocketed) {
+      const desiredYaw = Math.atan2(-Math.cos(cueAngle), -Math.sin(cueAngle));
+      this.targetYaw = this.currentYaw + shortestAngleDelta(this.currentYaw, desiredYaw);
+      this.targetPanX = Math.max(-0.85, Math.min(0.85, cueBall.x * 0.42 + Math.cos(cueAngle) * 0.22));
+      this.targetPanZ = Math.max(-0.45, Math.min(0.45, cueBall.z * 0.42 + Math.sin(cueAngle) * 0.22));
+    }
 
-    this.camera.position.copy(this.currentCamPos);
-    this.camera.lookAt(this.currentCamTarget);
+    // Smoothly damp spherical orbit, tilt, pan & zoom
+    const camLerp = Math.min(1, dt * 9.0);
+    this.currentYaw += shortestAngleDelta(this.currentYaw, this.targetYaw) * camLerp;
+    this.currentPitch = THREE.MathUtils.lerp(this.currentPitch, this.targetPitch, camLerp);
+    this.currentZoom = THREE.MathUtils.lerp(this.currentZoom, this.targetZoom, camLerp);
+    this.currentPanX = THREE.MathUtils.lerp(this.currentPanX, this.targetPanX, camLerp);
+    this.currentPanZ = THREE.MathUtils.lerp(this.currentPanZ, this.targetPanZ, camLerp);
+
+    const cosP = Math.cos(this.currentPitch);
+    const sinP = Math.sin(this.currentPitch);
+    const camX = this.currentPanX + ORBIT_RADIUS * cosP * Math.sin(this.currentYaw);
+    const camY = -0.02 + ORBIT_RADIUS * sinP;
+    const camZ = this.currentPanZ + ORBIT_RADIUS * cosP * Math.cos(this.currentYaw);
+
+    this.camera.position.set(camX, camY, camZ);
+    this.camera.lookAt(this.currentPanX, -0.02, this.currentPanZ);
     this._updateCameraFrustum();
 
     // 2. Sync all 16 Aramith balls + contact shadows
@@ -951,7 +1071,6 @@ export class BilliardsRenderer {
 
     // 3. Kitchen highlight & Ball-in-Hand placement ring
     this.kitchenOverlay.visible = Boolean(ballInHand && behindHeadString);
-    const cueBall = balls[0];
     if (ballInHand && cueBall && !cueBall.pocketed) {
       this.bihRing.visible = true;
       this.bihRing.position.set(cueBall.x, 0.003, cueBall.z);

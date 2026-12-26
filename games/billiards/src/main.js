@@ -87,10 +87,21 @@ class BilliardsGame {
     this.sliderStartY = 0;
     this.sliderTrackSpan = 170;
 
+    // 3D Camera Orbit, Tilt, Pan & Multi-Touch Pinch state
+    this.orbitMode = false;
+    this.camDragPointerId = null;
+    this.camDragLast = null;
+    this.camDragMode = 'orbit'; // 'orbit' | 'pan'
+    this.activeTouches = new Map();
+    this.pinchActive = false;
+    this.pinchPrevDist = 0;
+    this.pinchPrevMid = null;
+
     // Spin widget state (normalized -1..1 inside unit circle)
     this.spinX = 0;
     this.spinY = 0;
     this.spinDragging = false;
+    this.spinPointerId = null;
 
     // Ball-in-hand state
     this.bihValid = true;
@@ -133,6 +144,37 @@ class BilliardsGame {
     this._syncHud();
   }
 
+  _setOrbitMode(enabled) {
+    this.orbitMode = Boolean(enabled);
+    document.body.classList.toggle('orbit-mode', this.orbitMode);
+    if (!this.orbitMode) {
+      document.body.classList.remove('orbit-dragging');
+      if (this.camDragPointerId !== null) {
+        this.camDragPointerId = null;
+        this.camDragLast = null;
+      }
+    } else {
+      this._cancelPull();
+    }
+    this._syncCameraUi();
+  }
+
+  _syncCameraUi() {
+    if (this.el.btnCam) {
+      this.el.btnCam.textContent = `CAM ${this.renderer.getCameraModeName()}`;
+    }
+    if (this.el.btnOrbit) {
+      this.el.btnOrbit.classList.toggle('active', this.orbitMode);
+    }
+    if (this.el.btnCamReset) {
+      this.el.btnCamReset.textContent = `${this.renderer.getZoomPercent()}%`;
+    }
+    if (this.el.btnOrbitDone) {
+      const showPill = this.orbitMode && this.state !== 'title' && this.state !== 'gameover' && !this.isDemo;
+      this.el.btnOrbitDone.classList.toggle('hidden', !showPill);
+    }
+  }
+
   _cacheDom() {
     this.el = {
       overlayTitle: document.getElementById('overlay-title'),
@@ -149,6 +191,11 @@ class BilliardsGame {
       btnGoMenu: document.getElementById('btn-go-menu'),
       btnArcade: document.getElementById('btn-arcade'),
       btnCam: document.getElementById('btn-cam'),
+      btnOrbit: document.getElementById('btn-orbit'),
+      btnZoomIn: document.getElementById('btn-zoom-in'),
+      btnZoomOut: document.getElementById('btn-zoom-out'),
+      btnCamReset: document.getElementById('btn-cam-reset'),
+      btnOrbitDone: document.getElementById('btn-orbit-done'),
       btnMute: document.getElementById('btn-mute'),
       btnPause: document.getElementById('btn-pause'),
       gamepadBadge: document.getElementById('gamepad-badge'),
@@ -216,15 +263,41 @@ class BilliardsGame {
     this.el.btnPlayAgain?.addEventListener('click', () => this._startMatch(this.rules.mode, false));
     this.el.btnGoMenu?.addEventListener('click', () => this._returnToTitle());
 
-    // Cabinet service strip
+    // Cabinet service strip & 3D Camera toolbar
     this.el.btnArcade?.addEventListener('click', (e) => {
       e.currentTarget.blur();
       returnToArcade();
     });
     this.el.btnCam?.addEventListener('click', (e) => {
       e.currentTarget.blur();
-      const name = this.renderer.cycleCamera();
-      this.el.btnCam.textContent = `CAM ${name}`;
+      this.renderer.cycleCamera();
+      this._setOrbitMode(false);
+      this._syncCameraUi();
+    });
+    this.el.btnOrbit?.addEventListener('click', (e) => {
+      e.currentTarget.blur();
+      this._setOrbitMode(!this.orbitMode);
+    });
+    this.el.btnOrbitDone?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      e.currentTarget.blur();
+      this._setOrbitMode(false);
+    });
+    this.el.btnZoomIn?.addEventListener('click', (e) => {
+      e.currentTarget.blur();
+      this.renderer.zoomBy(1.22);
+      this._syncCameraUi();
+    });
+    this.el.btnZoomOut?.addEventListener('click', (e) => {
+      e.currentTarget.blur();
+      this.renderer.zoomBy(1 / 1.22);
+      this._syncCameraUi();
+    });
+    this.el.btnCamReset?.addEventListener('click', (e) => {
+      e.currentTarget.blur();
+      this.renderer.resetCamera();
+      this._setOrbitMode(false);
+      this._syncCameraUi();
     });
     this.el.btnMute?.addEventListener('click', (e) => {
       e.currentTarget.blur();
@@ -249,9 +322,18 @@ class BilliardsGame {
       } catch { /* ignore */ }
     };
 
+    // === MOUSE WHEEL / TRACKPAD PINCH ZOOM ===
+    this.canvas.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      if (this.isDemo) return;
+      const factor = Math.exp(-e.deltaY * 0.0014);
+      this.renderer.zoomBy(factor);
+      this._syncCameraUi();
+    }, { passive: false });
+
     // === POINTER CONTROLS ON TABLE CANVAS ===
-    // PC Mouse: move to aim, HOLD left click to smoothly draw cue back, RELEASE to shoot (right-click cancels)
-    // Touch / iPad: drag anywhere on table to rotate aim smoothly (quick tap snaps to target; lifting NEVER shoots!)
+    // PC Mouse: move to aim, HOLD left click to charge & release to shoot; RIGHT/MIDDLE drag orbits 3D camera (Shift+drag pans)
+    // Touch / iPad: 1-finger drag aims smoothly; 2-finger pinch zooms + drags 3D orbit/tilt; ORBIT button enables 1-finger orbit
     this.canvas.addEventListener('contextmenu', (e) => {
       e.preventDefault();
       if (this.mouseCharging || this.sliderPulling) {
@@ -267,12 +349,44 @@ class BilliardsGame {
       }
 
       const isTouchPointer = e.pointerType === 'touch' || e.pointerType === 'pen';
-      if (isTouchPointer) this._setTouchMode(true);
+      if (isTouchPointer) {
+        this._setTouchMode(true);
+        this.activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-      if (e.button === 2) {
-        if (this.mouseCharging || this.sliderPulling) this._cancelPull();
+        // 2-Finger Multi-Touch: immediately enter pinch-zoom + 3D orbit/tilt without disturbing aim!
+        if (this.activeTouches.size >= 2) {
+          this.touchAimPointerId = null;
+          this.touchAimStartScreen = null;
+          this.bihTouchPointerId = null;
+          this.camDragPointerId = null;
+          this.camDragLast = null;
+          const pts = [...this.activeTouches.values()];
+          this.pinchActive = true;
+          this.pinchPrevDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+          this.pinchPrevMid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
+          return;
+        }
+      }
+
+      // Right-click while charging cancels shot cleanly; otherwise Right/Middle drag orbits 3D camera!
+      if (e.button === 2 && (this.mouseCharging || this.sliderPulling)) {
+        this._cancelPull();
         return;
       }
+
+      const startCamDrag =
+        (!isTouchPointer && (e.button === 2 || e.button === 1)) ||
+        (this.orbitMode && (isTouchPointer || e.button === 0));
+
+      if (startCamDrag) {
+        this.camDragPointerId = e.pointerId;
+        this.camDragLast = { x: e.clientX, y: e.clientY };
+        this.camDragMode = e.shiftKey ? 'pan' : 'orbit';
+        document.body.classList.add('orbit-dragging');
+        safeCapture(this.canvas, e.pointerId);
+        return;
+      }
+
       if (e.button !== 0 && !isTouchPointer) return;
 
       const world = this.renderer.screenToTable(e.clientX, e.clientY);
@@ -329,6 +443,7 @@ class BilliardsGame {
       e.stopPropagation();
       this.audio.unlock();
       if (this.isDemo || this.state !== 'aim' || this.rules.isAiTurn()) return;
+      if (this.orbitMode) this._setOrbitMode(false);
       const rect = (this.el.touchCueTrack || cueBarTarget).getBoundingClientRect();
       this.sliderPulling = true;
       this.sliderPointerId = e.pointerId;
@@ -393,6 +508,42 @@ class BilliardsGame {
     window.addEventListener('pointermove', (e) => {
       if (this.isDemo) return;
 
+      // Update active touch map & handle 2-finger pinch-zoom + 3D orbit/tilt
+      if (this.activeTouches.has(e.pointerId)) {
+        this.activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (this.pinchActive && this.activeTouches.size >= 2) {
+          const pts = [...this.activeTouches.values()];
+          const curDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+          const curMid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
+          if (this.pinchPrevDist > 12 && curDist > 12) {
+            this.renderer.zoomBy(curDist / this.pinchPrevDist);
+          }
+          if (this.pinchPrevMid) {
+            const dx = curMid.x - this.pinchPrevMid.x;
+            const dy = curMid.y - this.pinchPrevMid.y;
+            this.renderer.orbitBy(-dx * 0.0068, dy * 0.0058);
+          }
+          this.pinchPrevDist = curDist;
+          this.pinchPrevMid = curMid;
+          this._syncCameraUi();
+          return;
+        }
+      }
+
+      // Active 3D Camera Orbit / Pan drag (Right/Middle mouse drag or 1-finger ORBIT mode)
+      if (this.camDragPointerId !== null && e.pointerId === this.camDragPointerId && this.camDragLast) {
+        const dx = e.clientX - this.camDragLast.x;
+        const dy = e.clientY - this.camDragLast.y;
+        this.camDragLast = { x: e.clientX, y: e.clientY };
+        if (this.camDragMode === 'pan' || e.shiftKey) {
+          this.renderer.panByScreen(dx, dy);
+        } else {
+          this.renderer.orbitBy(-dx * 0.0068, dy * 0.0058);
+        }
+        this._syncCameraUi();
+        return;
+      }
+
       if (this.sliderPulling && e.pointerId === this.sliderPointerId) {
         updateSliderPower(e.clientY);
         return;
@@ -430,7 +581,7 @@ class BilliardsGame {
         // Gentle automatic fine-aim damping during slow finger adjustments on iPad
         const damp = Math.abs(rawDelta) < 0.018 ? 0.56 : 1.0;
         this.cueAngle = normalizeAngle(this.cueAngle + rawDelta * damp);
-      } else if (e.pointerType === 'mouse' && !this.mouseCharging && !this.sliderPulling) {
+      } else if (e.pointerType === 'mouse' && !this.mouseCharging && !this.sliderPulling && !this.orbitMode) {
         if (e.shiftKey) {
           const cue = this.physics.getCueBall();
           const targetAng = Math.atan2(world.z - cue.z, world.x - cue.x);
@@ -443,6 +594,23 @@ class BilliardsGame {
     });
 
     const handleGlobalPointerUp = (e) => {
+      if (this.activeTouches.has(e.pointerId)) {
+        this.activeTouches.delete(e.pointerId);
+        if (this.pinchActive && this.activeTouches.size < 2) {
+          this.pinchActive = false;
+          this.pinchPrevDist = 0;
+          this.pinchPrevMid = null;
+        }
+      }
+
+      if (this.camDragPointerId !== null && e.pointerId === this.camDragPointerId) {
+        safeRelease(this.canvas, e.pointerId);
+        this.camDragPointerId = null;
+        this.camDragLast = null;
+        document.body.classList.remove('orbit-dragging');
+        return;
+      }
+
       if (this.sliderPulling && e.pointerId === this.sliderPointerId) {
         safeRelease(cueBarTarget, e.pointerId);
         const power = this.pullback;
@@ -499,7 +667,17 @@ class BilliardsGame {
 
     window.addEventListener('pointerup', handleGlobalPointerUp);
     window.addEventListener('pointercancel', (e) => {
-      if (e.pointerId === this.spinPointerId) {
+      this.activeTouches.delete(e.pointerId);
+      if (this.activeTouches.size < 2) {
+        this.pinchActive = false;
+        this.pinchPrevDist = 0;
+        this.pinchPrevMid = null;
+      }
+      if (e.pointerId === this.camDragPointerId) {
+        this.camDragPointerId = null;
+        this.camDragLast = null;
+        document.body.classList.remove('orbit-dragging');
+      } else if (e.pointerId === this.spinPointerId) {
         this.spinDragging = false;
         this.spinPointerId = null;
       } else if (
@@ -515,7 +693,7 @@ class BilliardsGame {
     // === KEYBOARD CONTROLS ===
     window.addEventListener('keydown', (e) => {
       const k = e.key.toLowerCase();
-      if (this.isDemo && !['g', 'm', 'n', 'c'].includes(k)) {
+      if (this.isDemo && !['g', 'm', 'n', 'c', 'v'].includes(k)) {
         returnToArcade();
         return;
       }
@@ -523,8 +701,25 @@ class BilliardsGame {
       this.keys.add(k);
 
       if (k === 'c' && !e.repeat) {
-        const name = this.renderer.cycleCamera();
-        if (this.el.btnCam) this.el.btnCam.textContent = `CAM ${name}`;
+        this.renderer.cycleCamera();
+        this._setOrbitMode(false);
+        this._syncCameraUi();
+        return;
+      }
+      if (k === 'v' && !e.repeat) {
+        this.renderer.resetCamera();
+        this._setOrbitMode(false);
+        this._syncCameraUi();
+        return;
+      }
+      if ((k === '=' || k === '+') && !e.repeat) {
+        this.renderer.zoomBy(1.18);
+        this._syncCameraUi();
+        return;
+      }
+      if ((k === '-' || k === '_') && !e.repeat) {
+        this.renderer.zoomBy(1 / 1.18);
+        this._syncCameraUi();
         return;
       }
       if (k === 'n' && !e.repeat) {
@@ -542,6 +737,8 @@ class BilliardsGame {
         if (this.mouseCharging || this.sliderPulling || this.keyCharging) {
           e.preventDefault();
           this._cancelPull();
+        } else if (this.orbitMode) {
+          this._setOrbitMode(false);
         } else if (this.state === 'title') {
           returnToArcade();
         } else if (this.state !== 'gameover') {
@@ -855,8 +1052,9 @@ class BilliardsGame {
 
     if (pad) {
       if (pad.just('select') || pad.just('y')) {
-        const name = this.renderer.cycleCamera();
-        if (this.el.btnCam) this.el.btnCam.textContent = `CAM ${name}`;
+        this.renderer.cycleCamera();
+        this._setOrbitMode(false);
+        this._syncCameraUi();
       }
       if (this.state === 'title') {
         if (pad.justDir.left || pad.justDir.right) {
@@ -876,6 +1074,22 @@ class BilliardsGame {
       if (pad.just('start') && this.state !== 'title' && this.state !== 'gameover') {
         this._togglePause();
         return;
+      }
+    }
+
+    // Continuous 3D Camera Orbit & Tilt via keyboard (Q/E orbit, W/S tilt when not ball-in-hand)
+    if (this.state !== 'title' && this.state !== 'gameover') {
+      let camYawInput = 0;
+      let camPitchInput = 0;
+      if (this.keys.has('q')) camYawInput -= 1;
+      if (this.keys.has('e')) camYawInput += 1;
+      if (this.state !== 'ball_in_hand') {
+        if (this.keys.has('w') || this.keys.has('arrowup')) camPitchInput += 1;
+        if (this.keys.has('s') || this.keys.has('arrowdown')) camPitchInput -= 1;
+      }
+      if (camYawInput !== 0 || camPitchInput !== 0) {
+        this.renderer.orbitBy(camYawInput * 1.45 * dt, camPitchInput * 1.05 * dt);
+        this._syncCameraUi();
       }
     }
 
@@ -961,9 +1175,7 @@ class BilliardsGame {
       this.el.btnMute.textContent = this.audio.muted ? 'SFX OFF' : 'SFX ON';
       this.el.btnMute.classList.toggle('muted', this.audio.muted);
     }
-    if (this.el.btnCam) {
-      this.el.btnCam.textContent = `CAM ${this.renderer.getCameraModeName()}`;
-    }
+    this._syncCameraUi();
   }
 
   _updatePowerUi() {
@@ -1075,11 +1287,12 @@ class BilliardsGame {
     // Show confirm button during Ball-in-Hand on touch / iPad
     const showPlaceBtn = this.state === 'ball_in_hand' && !r.isAiTurn() && !this.isDemo && this.isTouchMode;
     this.el.btnPlaceCue?.classList.toggle('hidden', !showPlaceBtn);
+    this._syncCameraUi();
 
     if (this.el.attractHint) {
       this.el.attractHint.textContent = this.isTouchMode
-        ? 'DRAG TABLE TO AIM · PULL LEFT CUE BAR TO SHOOT · SLIDE UP TO CANCEL · SPIN BOTTOM-RIGHT'
-        : 'MOUSE AIM · HOLD CLICK / SPACE TO CHARGE & RELEASE · RIGHT-CLICK CANCEL · SPIN BOTTOM-RIGHT';
+        ? '1-FINGER AIM · PULL LEFT CUE BAR · 2-FINGER PINCH ZOOM & 3D ORBIT · SPIN BOTTOM-RIGHT'
+        : 'MOUSE AIM · HOLD CLICK / SPACE TO SHOOT · RIGHT-DRAG 3D ORBIT · SCROLL ZOOM · SPIN BOTTOM-RIGHT';
     }
 
     if (this.el.hudStatus) {
@@ -1101,11 +1314,11 @@ class BilliardsGame {
         if (this.isTouchMode) {
           this.el.hudStatus.textContent = r.isBreakShot
             ? `${r.playerNames[r.currentPlayer]} · BREAK — PULL LEFT CUE BAR`
-            : `${r.playerNames[r.currentPlayer]} · DRAG TO AIM · PULL LEFT BAR`;
+            : `${r.playerNames[r.currentPlayer]} · 1-FINGER AIM · 2-FINGER 3D CAM`;
         } else {
           this.el.hudStatus.textContent = r.isBreakShot
             ? `${r.playerNames[r.currentPlayer]} · BREAK — HOLD CLICK / SPACE TO SHOOT`
-            : `${r.playerNames[r.currentPlayer]} · AIM & HOLD CLICK TO SHOOT`;
+            : `${r.playerNames[r.currentPlayer]} · HOLD CLICK SHOOT · RIGHT-DRAG 3D CAM`;
         }
       } else {
         this.el.hudStatus.textContent = '8-BALL CHAMPIONSHIP · 9-FOOT TABLE';

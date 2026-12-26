@@ -49,7 +49,13 @@
       <nav class="hud-controls" aria-label="Cabinet controls">
         <button id="btn-arcade" class="util-btn menu-link" type="button" title="Return to Arcade Menu">MENU</button>
         <span id="gamepad-badge" class="util-tag hidden">PAD</span>
-        <button id="btn-cam" class="util-btn" type="button" title="Cycle Isometric Camera (C)">CAM ISOMETRIC</button>
+        <button id="btn-cam" class="util-btn" type="button" title="Cycle Camera Preset (C)">CAM ISOMETRIC</button>
+        <button id="btn-orbit" class="util-btn" type="button" title="Toggle 1-Finger / Left-Drag 3D Camera Orbit">ORBIT</button>
+        <span class="cam-zoom-group" aria-label="Camera zoom">
+          <button id="btn-zoom-out" class="util-btn zoom-btn" type="button" title="Zoom Out (-)">−</button>
+          <button id="btn-zoom-in" class="util-btn zoom-btn" type="button" title="Zoom In (+)">+</button>
+          <button id="btn-cam-reset" class="util-btn" type="button" title="Reset Camera (V)">100%</button>
+        </span>
         <button id="btn-crt" class="util-btn" type="button" title="Toggle CRT scanlines (G)">CRT OFF</button>
         <button id="btn-mute" class="util-btn" type="button" title="Toggle SFX (N)">SFX ON</button>
         <button id="btn-pause" class="util-btn" type="button" title="Pause (P)">PAUSE</button>
@@ -76,6 +82,9 @@
 
     <!-- Ball-in-Hand Confirm Pill (for Touch / iPad placement) -->
     <button id="btn-place-cue" class="place-cue-btn hidden" type="button">SET CUE BALL</button>
+
+    <!-- 3D Camera Orbit Mode Pill (appears only when 1-finger ORBIT mode is toggled on) -->
+    <button id="btn-orbit-done" class="orbit-mode-pill hidden" type="button">3D CAMERA MODE — DRAG TO ORBIT · TAP TO AIM</button>
 
     <!-- Tactile Desktop Stroke Power Bar (Bottom Center) -->
     <div id="power-gauge" class="power-gauge" aria-hidden="true">

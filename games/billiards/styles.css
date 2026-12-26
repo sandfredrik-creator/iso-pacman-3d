@@ -100,7 +100,7 @@ body.is-embedded .cabinet-crt-overlay {
 
 .scoreboard {
   display: grid;
-  grid-template-columns: minmax(195px, 260px) minmax(200px, 310px) minmax(195px, 260px);
+  grid-template-columns: minmax(185px, 245px) minmax(250px, 360px) minmax(185px, 245px);
   align-items: center;
   gap: 12px;
   padding: 8px 14px;
@@ -293,6 +293,50 @@ body.is-embedded .cabinet-crt-overlay {
 .util-tag {
   color: #7bdba9;
   cursor: default;
+}
+
+.cam-zoom-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 5px;
+  border-left: 1px solid rgba(201, 161, 82, 0.24);
+  border-right: 1px solid rgba(201, 161, 82, 0.24);
+}
+
+.zoom-btn {
+  padding: 1px 5px;
+  font-size: 13px;
+  line-height: 1;
+  color: var(--brass-bright);
+}
+
+body.orbit-mode #game-canvas {
+  cursor: grab;
+}
+
+body.orbit-mode.orbit-dragging #game-canvas {
+  cursor: grabbing;
+}
+
+.orbit-mode-pill {
+  position: fixed;
+  bottom: calc(56px + var(--safe-bottom));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 18;
+  padding: 8px 18px;
+  background: rgba(20, 14, 10, 0.92);
+  border: 1px solid var(--brass-bright);
+  border-radius: 4px;
+  color: var(--brass-bright);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.58);
 }
 
 /* === TOUCH / IPAD VERTICAL CUE POWER BAR (LEFT EDGE) === */
