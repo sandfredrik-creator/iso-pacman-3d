@@ -128,7 +128,7 @@
     "url": "games/billiards/index.html",
     "hiScoreKey": "iso_billiards_hiscore_v1",
     "defaultHiScore": 0,
-    "controls": "MOUSE AIM · DRAG BACK & RELEASE SHOOT · SPIN WIDGET · C CAM · G CRT",
+    "controls": "AIM · HOLD CLICK / SPACE (PC) OR LEFT CUE BAR (TOUCH) · SPIN · C CAM",
     "hasModeSelector": true,
     "modes": ["ai", "2p"]
   }

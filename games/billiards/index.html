@@ -32,7 +32,7 @@
 
         <div class="scoreboard-center">
           <span class="match-label">8-BALL POOL</span>
-          <span id="hud-status" class="status-line">BREAK SHOT — DRAG BACK &amp; RELEASE</span>
+          <span id="hud-status" class="status-line">BREAK SHOT — HOLD TO SHOOT</span>
         </div>
 
         <div id="hud-p2" class="player-card right">
@@ -56,7 +56,28 @@
       </nav>
     </header>
 
-    <!-- Tactile Pull-Back Shot Power Bar (Bottom Center) -->
+    <!-- Touch / iPad Vertical Cue Power Slider (Left Edge) -->
+    <aside id="touch-cue-bar" class="touch-cue-bar" aria-label="Cue power slider">
+      <span id="touch-cue-pct" class="touch-cue-pct">PULL</span>
+      <div id="touch-cue-track" class="touch-cue-track">
+        <div class="touch-cue-ticks" aria-hidden="true">
+          <span></span><span></span><span></span>
+        </div>
+        <div id="touch-cue-fill" class="touch-cue-fill"></div>
+        <div id="touch-cue-handle" class="touch-cue-handle" aria-hidden="true">
+          <span class="cue-tip-cap"></span>
+          <span class="cue-ferrule"></span>
+          <span class="cue-shaft"></span>
+          <span class="cue-wrap"></span>
+        </div>
+      </div>
+      <span id="touch-cue-foot" class="touch-cue-foot">SHOOT</span>
+    </aside>
+
+    <!-- Ball-in-Hand Confirm Pill (for Touch / iPad placement) -->
+    <button id="btn-place-cue" class="place-cue-btn hidden" type="button">SET CUE BALL</button>
+
+    <!-- Tactile Desktop Stroke Power Bar (Bottom Center) -->
     <div id="power-gauge" class="power-gauge" aria-hidden="true">
       <span class="power-label">STROKE</span>
       <div class="power-track">
@@ -95,7 +116,7 @@
           <button id="btn-mode-2p" class="mode-btn" type="button">2P VERSUS</button>
         </div>
         <button id="btn-start" class="attract-prompt" type="button">PLAY RACK</button>
-        <p class="attract-hint">AIM WITH MOUSE · PULL BACK &amp; RELEASE TO SHOOT · RIGHT-CLICK CANCEL · SHIFT FINE AIM · SPIN BOTTOM-RIGHT</p>
+        <p id="attract-hint" class="attract-hint">MOUSE AIM · HOLD CLICK / SPACE TO CHARGE &amp; RELEASE · RIGHT-CLICK CANCEL · SPIN BOTTOM-RIGHT</p>
       </div>
     </section>
 

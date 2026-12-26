@@ -1025,7 +1025,7 @@ const FALLBACK_GAMES = [
   { id: 'missile', num: '07', name: 'MISSILE', title: 'MISSILE COMMAND', tileClass: 'tile-mc', nameClass: 'emerald', url: 'games/missile/index.html', hiScoreKey: 'iso_missile_hiscore_v1', defaultHiScore: 0, controls: 'MOUSE / ARROWS AIM · CLICK / SPACE FIRE · 1/2/3 SILOS · M BGM · G CRT', hasModeSelector: false },
   { id: 'marble', num: '08', name: 'MARBLE', title: 'MARBLE MADNESS', tileClass: 'tile-mm', nameClass: 'teal', url: 'games/marble/index.html', hiScoreKey: 'iso_marble_hiscore_v1', defaultHiScore: 0, controls: 'DRAG / FLICK TRACKBALL · WASD / ARROWS · C CAM · L LOCK · G CRT', hasModeSelector: true, modes: ['1p', 'ai'] },
   { id: 'invaders', num: '09', name: 'INVADERS', title: 'SPACE INVADERS', tileClass: 'tile-si', nameClass: 'lime', url: 'games/invaders/index.html', hiScoreKey: 'iso_invaders_hiscore_v1', defaultHiScore: 0, controls: 'MOUSE / ARROWS MOVE · CLICK / SPACE FIRE · V VIEW · M BGM · G CRT', hasModeSelector: false },
-  { id: 'billiards', num: '10', name: 'BILLIARDS', title: '8-BALL BILLIARDS', tileClass: 'tile-bil', nameClass: 'brass', url: 'games/billiards/index.html', hiScoreKey: 'iso_billiards_hiscore_v1', defaultHiScore: 0, controls: 'MOUSE AIM · DRAG BACK & RELEASE SHOOT · SPIN WIDGET · C CAM · G CRT', hasModeSelector: true, modes: ['ai', '2p'] },
+  { id: 'billiards', num: '10', name: 'BILLIARDS', title: '8-BALL BILLIARDS', tileClass: 'tile-bil', nameClass: 'brass', url: 'games/billiards/index.html', hiScoreKey: 'iso_billiards_hiscore_v1', defaultHiScore: 0, controls: 'AIM · HOLD CLICK / SPACE (PC) OR LEFT CUE BAR (TOUCH) · SPIN · C CAM', hasModeSelector: true, modes: ['ai', '2p'] },
 ];
 
 const MENU_IDLE_DEMO_SECONDS = 15;
@@ -1405,7 +1405,7 @@ class ArcadeLauncher {
         : (cur.id === 'marble' && this.marbleMode === 'ai')
           ? 'VS AI RED MARBLE · FINISH 1ST FOR +5s BONUS · DRAG / WASD / GAMEPAD'
           : (cur.id === 'billiards' && this.billiardsMode === '2p')
-            ? '2P HOTSEAT 8-BALL · MOUSE AIM · PULL BACK & RELEASE · SPIN CONTROL'
+            ? '2P HOTSEAT 8-BALL · HOLD CLICK (PC) OR LEFT CUE BAR (TOUCH) · SPIN'
             : (cur.controls || '');
     }
     this.menuBackdrop?.setSelectedIndex(this.selectedIndex);

@@ -51,24 +51,41 @@ class BilliardsGame {
     // Cabinet bridge (handles CRT toggle, build stamp, portal messages)
     this.bridge = initCabinetBridge();
 
+    // Detect touch / iPad capability (works even in iPadOS Safari Desktop mode!)
+    this.isTouchMode = Boolean(
+      (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0) ||
+      window.matchMedia?.('(pointer: coarse)')?.matches ||
+      window.matchMedia?.('(any-pointer: coarse)')?.matches
+    );
+    document.body.classList.toggle('touch-mode', this.isTouchMode);
+
     // High-level game state: 'title' | 'aim' | 'ball_in_hand' | 'simulating' | 'ai_thinking' | 'gameover' | 'paused'
     this.state = 'title';
     this.stateBeforePause = 'aim';
     this.hiScore = readHiScore();
 
-    // Aiming & Pull-back cue state
+    // Aiming & unified stroke power state
     this.cueAngle = 0; // radians in XZ plane (0 = +X toward rack)
     this.pullback = 0; // 0..1
-    this.isPulling = false;
-    this.pullPointerId = null;
-    this.pullAnchorWorld = null;
-    this.pullDirX = 1;
-    this.pullDirZ = 0;
 
-    // Keyboard / gamepad charge state
+    // PC Mouse / Keyboard / Gamepad hold-to-charge state (Option 1)
+    this.mouseCharging = false;
+    this.mouseChargePointerId = null;
     this.keys = new Set();
     this.keyCharging = false;
-    this.keyChargeDir = 1;
+    this.chargeDir = 1;
+
+    // Touch / iPad table aim & vertical cue power bar state (Option 2)
+    this.touchAimPointerId = null;
+    this.touchAimLastAngle = 0;
+    this.touchAimStartScreen = null;
+    this.touchAimStartTime = 0;
+    this.touchAimMoved = false;
+
+    this.sliderPulling = false;
+    this.sliderPointerId = null;
+    this.sliderStartY = 0;
+    this.sliderTrackSpan = 170;
 
     // Spin widget state (normalized -1..1 inside unit circle)
     this.spinX = 0;
@@ -77,6 +94,7 @@ class BilliardsGame {
 
     // Ball-in-hand state
     this.bihValid = true;
+    this.bihTouchPointerId = null;
 
     // AI choreographed shot animation state
     this.aiPlan = null;
@@ -93,6 +111,7 @@ class BilliardsGame {
     this._syncModeButtons();
     this._syncServiceButtons();
     this._updateSpinWidgetUi();
+    this._updatePowerUi();
     this._syncHud();
 
     // If launched via portal idle attract demo, run live AI exhibition right away
@@ -105,6 +124,15 @@ class BilliardsGame {
     requestAnimationFrame(this._tick);
   }
 
+  _setTouchMode(enabled) {
+    const next = Boolean(enabled);
+    if (this.isTouchMode === next) return;
+    this.isTouchMode = next;
+    document.body.classList.toggle('touch-mode', next);
+    this._updateSpinWidgetUi();
+    this._syncHud();
+  }
+
   _cacheDom() {
     this.el = {
       overlayTitle: document.getElementById('overlay-title'),
@@ -113,6 +141,7 @@ class BilliardsGame {
       btnModeAi: document.getElementById('btn-mode-ai'),
       btnMode2p: document.getElementById('btn-mode-2p'),
       btnStart: document.getElementById('btn-start'),
+      attractHint: document.getElementById('attract-hint'),
       btnResume: document.getElementById('btn-resume'),
       btnRestartPause: document.getElementById('btn-restart-pause'),
       btnPauseMenu: document.getElementById('btn-pause-menu'),
@@ -137,6 +166,14 @@ class BilliardsGame {
       powerWrap: document.getElementById('power-gauge'),
       powerFill: document.getElementById('power-fill'),
       powerPct: document.getElementById('power-pct'),
+
+      touchCueBar: document.getElementById('touch-cue-bar'),
+      touchCueTrack: document.getElementById('touch-cue-track'),
+      touchCueFill: document.getElementById('touch-cue-fill'),
+      touchCueHandle: document.getElementById('touch-cue-handle'),
+      touchCuePct: document.getElementById('touch-cue-pct'),
+      touchCueFoot: document.getElementById('touch-cue-foot'),
+      btnPlaceCue: document.getElementById('btn-place-cue'),
 
       spinPad: document.getElementById('spin-ball'),
       spinDot: document.getElementById('spin-dot'),
@@ -202,10 +239,22 @@ class BilliardsGame {
       }
     });
 
-    // === POINTER CONTROLS ON TABLE CANVAS (Aim, Pull-Back Drag, Ball-in-Hand) ===
+    // Safe pointer capture helpers (Safari/iPadOS & synthetic events throw NotFoundError on inactive pointerIds)
+    const safeCapture = (el, pointerId) => {
+      try { el?.setPointerCapture?.(pointerId); } catch { /* ignore */ }
+    };
+    const safeRelease = (el, pointerId) => {
+      try {
+        if (el?.hasPointerCapture?.(pointerId)) el.releasePointerCapture(pointerId);
+      } catch { /* ignore */ }
+    };
+
+    // === POINTER CONTROLS ON TABLE CANVAS ===
+    // PC Mouse: move to aim, HOLD left click to smoothly draw cue back, RELEASE to shoot (right-click cancels)
+    // Touch / iPad: drag anywhere on table to rotate aim smoothly (quick tap snaps to target; lifting NEVER shoots!)
     this.canvas.addEventListener('contextmenu', (e) => {
       e.preventDefault();
-      if (this.isPulling) {
+      if (this.mouseCharging || this.sliderPulling) {
         this._cancelPull();
       }
     });
@@ -216,100 +265,88 @@ class BilliardsGame {
         returnToArcade();
         return;
       }
+
+      const isTouchPointer = e.pointerType === 'touch' || e.pointerType === 'pen';
+      if (isTouchPointer) this._setTouchMode(true);
+
       if (e.button === 2) {
-        if (this.isPulling) this._cancelPull();
+        if (this.mouseCharging || this.sliderPulling) this._cancelPull();
         return;
       }
-      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      if (e.button !== 0 && !isTouchPointer) return;
 
       const world = this.renderer.screenToTable(e.clientX, e.clientY);
       if (!world) return;
 
+      // BALL-IN-HAND PLACEMENT
       if (this.state === 'ball_in_hand' && !this.rules.isAiTurn()) {
         const spot = this.physics.findNearestValidCueSpot(world.x, world.z, this.rules.behindHeadString);
         this.physics.placeCueBall(spot.x, spot.z);
         this.bihValid = spot.valid;
-        if (spot.valid) {
-          this.rules.ballInHand = false;
-          this.rules.behindHeadString = false;
-          this.state = 'aim';
-          this.audio.playChalk();
-          this._autoFaceNearestLegalBall();
-          this._syncHud();
+
+        if (isTouchPointer) {
+          // On iPad/touch: dragging positions cue ball smoothly; tap "SET CUE BALL" button to confirm
+          this.bihTouchPointerId = e.pointerId;
+          safeCapture(this.canvas, e.pointerId);
+        } else if (spot.valid) {
+          this._confirmBallInHand();
         }
-        return;
-      }
-
-      if (this.state === 'aim' && !this.rules.isAiTurn()) {
-        // Lock current aim line & start smooth pull-back cue drag!
-        // On touch devices, tapping updates aim toward finger first if far from cue, then pulling back draws cue
-        if (e.pointerType !== 'mouse') {
-          this._aimTowardWorld(world.x, world.z);
-        }
-        this.isPulling = true;
-        this.pullPointerId = e.pointerId;
-        this.pullAnchorWorld = { x: world.x, z: world.z };
-        this.pullDirX = Math.cos(this.cueAngle);
-        this.pullDirZ = Math.sin(this.cueAngle);
-        this.pullback = 0;
-        this.canvas.setPointerCapture?.(e.pointerId);
-        this._updatePowerUi();
-      }
-    });
-
-    this.canvas.addEventListener('pointermove', (e) => {
-      if (this.isDemo) return;
-      const world = this.renderer.screenToTable(e.clientX, e.clientY);
-      if (!world) return;
-
-      if (this.state === 'ball_in_hand' && !this.rules.isAiTurn()) {
-        const spot = this.physics.findNearestValidCueSpot(world.x, world.z, this.rules.behindHeadString);
-        this.physics.placeCueBall(spot.x, spot.z);
-        this.bihValid = spot.valid;
         return;
       }
 
       if (this.state !== 'aim' || this.rules.isAiTurn()) return;
 
-      if (this.isPulling && e.pointerId === this.pullPointerId && this.pullAnchorWorld) {
-        // Project drag displacement onto the backward cue vector (-pullDir)
-        const dx = world.x - this.pullAnchorWorld.x;
-        const dz = world.z - this.pullAnchorWorld.z;
-        const backDist = -(dx * this.pullDirX + dz * this.pullDirZ);
-        // Full power over ~0.68 m world drag (comfortable on any screen!)
-        this.pullback = Math.max(0, Math.min(1, backDist / 0.68));
+      if (isTouchPointer) {
+        // Touch / iPad: drag anywhere on the felt to rotate aim smoothly without accidental shots
+        const cue = this.physics.getCueBall();
+        if (!cue || cue.pocketed) return;
+        this.touchAimPointerId = e.pointerId;
+        this.touchAimLastAngle = Math.atan2(world.z - cue.z, world.x - cue.x);
+        this.touchAimStartScreen = { x: e.clientX, y: e.clientY };
+        this.touchAimStartTime = performance.now();
+        this.touchAimMoved = false;
+        safeCapture(this.canvas, e.pointerId);
+      } else {
+        // PC Mouse: Hold Left Click to lock aim & smoothly charge shot power!
+        this.mouseCharging = true;
+        this.mouseChargePointerId = e.pointerId;
+        this.chargeDir = 1;
+        this.pullback = 0.05;
+        safeCapture(this.canvas, e.pointerId);
         this._updatePowerUi();
-      } else if (!this.isPulling && e.pointerType === 'mouse') {
-        if (e.shiftKey) {
-          // Shift + mouse move: silky micro fine-aim
-          const cue = this.physics.getCueBall();
-          const targetAng = Math.atan2(world.z - cue.z, world.x - cue.x);
-          const diff = normalizeAngle(targetAng - this.cueAngle);
-          this.cueAngle = normalizeAngle(this.cueAngle + diff * 0.14);
-        } else {
-          this._aimTowardWorld(world.x, world.z);
-        }
       }
     });
 
-    const endPull = (e) => {
-      if (!this.isPulling || e.pointerId !== this.pullPointerId) return;
-      this.canvas.releasePointerCapture?.(e.pointerId);
-      const power = this.pullback;
-      this.isPulling = false;
-      this.pullPointerId = null;
-      this.pullAnchorWorld = null;
-      this.pullback = 0;
+    // === TOUCH / IPAD VERTICAL CUE POWER BAR (LEFT EDGE — OPTION 2) ===
+    const cueBarTarget = this.el.touchCueBar;
+    const updateSliderPower = (clientY) => {
+      const pullPx = clientY - this.sliderStartY;
+      this.pullback = Math.max(0, Math.min(1, pullPx / Math.max(90, this.sliderTrackSpan)));
       this._updatePowerUi();
-
-      // Release threshold: dragging < 4% cleanly cancels without wasting a turn
-      if (power >= 0.04 && this.state === 'aim' && !this.rules.isAiTurn()) {
-        this._executeShot(this.cueAngle, power, this.spinX, this.spinY);
-      }
     };
 
-    this.canvas.addEventListener('pointerup', endPull);
-    this.canvas.addEventListener('pointercancel', () => this._cancelPull());
+    cueBarTarget?.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+      this.audio.unlock();
+      if (this.isDemo || this.state !== 'aim' || this.rules.isAiTurn()) return;
+      const rect = (this.el.touchCueTrack || cueBarTarget).getBoundingClientRect();
+      this.sliderPulling = true;
+      this.sliderPointerId = e.pointerId;
+      // Anchor smoothly where thumb grabs the handle (clamped to upper 32% so pulling downward always reaches 100%)
+      this.sliderStartY = Math.min(e.clientY, rect.top + rect.height * 0.32);
+      this.sliderTrackSpan = Math.max(100, (rect.bottom - 12) - this.sliderStartY);
+      safeCapture(cueBarTarget, e.pointerId);
+      updateSliderPower(e.clientY);
+    });
+
+    // === BALL-IN-HAND CONFIRM BUTTON (TOUCH / IPAD) ===
+    this.el.btnPlaceCue?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      e.currentTarget.blur();
+      if (this.state === 'ball_in_hand' && !this.rules.isAiTurn() && this.bihValid) {
+        this._confirmBallInHand();
+      }
+    });
 
     // === INTERACTIVE CUE-BALL SPIN (ENGLISH / FOLLOW / DRAW) WIDGET ===
     const updateSpinFromPointer = (clientX, clientY, playTick = false) => {
@@ -325,7 +362,6 @@ class BilliardsGame {
         sx /= mag;
         sy /= mag;
       }
-      // Subtle snap to dead center when very close
       if (mag < 0.09) {
         sx = 0;
         sy = 0;
@@ -341,27 +377,139 @@ class BilliardsGame {
       this.audio.unlock();
       if (this.state !== 'aim' || this.rules.isAiTurn()) return;
       this.spinDragging = true;
-      this.el.spinPad.setPointerCapture?.(e.pointerId);
+      this.spinPointerId = e.pointerId;
+      safeCapture(this.el.spinPad, e.pointerId);
       updateSpinFromPointer(e.clientX, e.clientY, true);
     });
-    this.el.spinPad?.addEventListener('pointermove', (e) => {
-      if (!this.spinDragging) return;
-      e.stopPropagation();
-      updateSpinFromPointer(e.clientX, e.clientY, false);
-    });
-    const endSpin = (e) => {
-      if (!this.spinDragging) return;
-      this.spinDragging = false;
-      this.el.spinPad?.releasePointerCapture?.(e.pointerId);
-    };
-    this.el.spinPad?.addEventListener('pointerup', endSpin);
-    this.el.spinPad?.addEventListener('pointercancel', endSpin);
 
     this.el.btnSpinReset?.addEventListener('click', (e) => {
       e.stopPropagation();
       e.currentTarget.blur();
       this._resetSpin();
       this.audio.playChalk();
+    });
+
+    // === WINDOW-LEVEL POINTER TRACKING (Reliable release even when finger/cursor leaves element bounds!) ===
+    window.addEventListener('pointermove', (e) => {
+      if (this.isDemo) return;
+
+      if (this.sliderPulling && e.pointerId === this.sliderPointerId) {
+        updateSliderPower(e.clientY);
+        return;
+      }
+
+      if (this.spinDragging && e.pointerId === this.spinPointerId) {
+        updateSpinFromPointer(e.clientX, e.clientY, false);
+        return;
+      }
+
+      const world = this.renderer.screenToTable(e.clientX, e.clientY);
+      if (!world) return;
+
+      if (this.state === 'ball_in_hand' && !this.rules.isAiTurn()) {
+        if (e.pointerType === 'mouse' || e.pointerId === this.bihTouchPointerId) {
+          const spot = this.physics.findNearestValidCueSpot(world.x, world.z, this.rules.behindHeadString);
+          this.physics.placeCueBall(spot.x, spot.z);
+          this.bihValid = spot.valid;
+        }
+        return;
+      }
+
+      if (this.state !== 'aim' || this.rules.isAiTurn()) return;
+
+      if (e.pointerId === this.touchAimPointerId) {
+        const cue = this.physics.getCueBall();
+        if (!cue || cue.pocketed) return;
+        if (this.touchAimStartScreen) {
+          const movedPx = Math.hypot(e.clientX - this.touchAimStartScreen.x, e.clientY - this.touchAimStartScreen.y);
+          if (movedPx > 8) this.touchAimMoved = true;
+        }
+        const curAngle = Math.atan2(world.z - cue.z, world.x - cue.x);
+        const rawDelta = normalizeAngle(curAngle - this.touchAimLastAngle);
+        this.touchAimLastAngle = curAngle;
+        // Gentle automatic fine-aim damping during slow finger adjustments on iPad
+        const damp = Math.abs(rawDelta) < 0.018 ? 0.56 : 1.0;
+        this.cueAngle = normalizeAngle(this.cueAngle + rawDelta * damp);
+      } else if (e.pointerType === 'mouse' && !this.mouseCharging && !this.sliderPulling) {
+        if (e.shiftKey) {
+          const cue = this.physics.getCueBall();
+          const targetAng = Math.atan2(world.z - cue.z, world.x - cue.x);
+          const diff = normalizeAngle(targetAng - this.cueAngle);
+          this.cueAngle = normalizeAngle(this.cueAngle + diff * 0.14);
+        } else {
+          this._aimTowardWorld(world.x, world.z);
+        }
+      }
+    });
+
+    const handleGlobalPointerUp = (e) => {
+      if (this.sliderPulling && e.pointerId === this.sliderPointerId) {
+        safeRelease(cueBarTarget, e.pointerId);
+        const power = this.pullback;
+        this.sliderPulling = false;
+        this.sliderPointerId = null;
+        this.pullback = 0;
+        this._updatePowerUi();
+
+        // Sliding back into the top < 6% zone cancels cleanly without shooting
+        if (power >= 0.06 && this.state === 'aim' && !this.rules.isAiTurn()) {
+          this._executeShot(this.cueAngle, power, this.spinX, this.spinY);
+        }
+        return;
+      }
+
+      if (this.spinDragging && e.pointerId === this.spinPointerId) {
+        safeRelease(this.el.spinPad, e.pointerId);
+        this.spinDragging = false;
+        this.spinPointerId = null;
+        return;
+      }
+
+      if (e.pointerId === this.bihTouchPointerId) {
+        safeRelease(this.canvas, e.pointerId);
+        this.bihTouchPointerId = null;
+        return;
+      }
+
+      if (e.pointerId === this.touchAimPointerId) {
+        safeRelease(this.canvas, e.pointerId);
+        const wasQuickTap = !this.touchAimMoved && (performance.now() - this.touchAimStartTime) < 260;
+        this.touchAimPointerId = null;
+        this.touchAimStartScreen = null;
+        if (wasQuickTap && this.state === 'aim' && !this.rules.isAiTurn()) {
+          const world = this.renderer.screenToTable(e.clientX, e.clientY);
+          if (world) this._aimTowardWorld(world.x, world.z);
+        }
+        return;
+      }
+
+      if (this.mouseCharging && e.pointerId === this.mouseChargePointerId) {
+        safeRelease(this.canvas, e.pointerId);
+        const power = this.pullback;
+        this.mouseCharging = false;
+        this.mouseChargePointerId = null;
+        this.pullback = 0;
+        this._updatePowerUi();
+
+        if (power >= 0.04 && this.state === 'aim' && !this.rules.isAiTurn()) {
+          this._executeShot(this.cueAngle, power, this.spinX, this.spinY);
+        }
+      }
+    };
+
+    window.addEventListener('pointerup', handleGlobalPointerUp);
+    window.addEventListener('pointercancel', (e) => {
+      if (e.pointerId === this.spinPointerId) {
+        this.spinDragging = false;
+        this.spinPointerId = null;
+      } else if (
+        e.pointerId === this.sliderPointerId ||
+        e.pointerId === this.mouseChargePointerId ||
+        e.pointerId === this.touchAimPointerId ||
+        e.pointerId === this.bihTouchPointerId
+      ) {
+        this._cancelPull();
+      }
     });
 
     // === KEYBOARD CONTROLS ===
@@ -391,12 +539,9 @@ class BilliardsGame {
         return;
       }
       if (k === 'escape' && !e.repeat) {
-        if (this.isPulling) {
+        if (this.mouseCharging || this.sliderPulling || this.keyCharging) {
+          e.preventDefault();
           this._cancelPull();
-        } else if (this.keyCharging) {
-          this.keyCharging = false;
-          this.pullback = 0;
-          this._updatePowerUi();
         } else if (this.state === 'title') {
           returnToArcade();
         } else if (this.state !== 'gameover') {
@@ -433,14 +578,7 @@ class BilliardsGame {
       if (this.state === 'ball_in_hand' && !this.rules.isAiTurn()) {
         if ((k === 'enter' || k === ' ') && !e.repeat) {
           e.preventDefault();
-          if (this.bihValid) {
-            this.rules.ballInHand = false;
-            this.rules.behindHeadString = false;
-            this.state = 'aim';
-            this.audio.playChalk();
-            this._autoFaceNearestLegalBall();
-            this._syncHud();
-          }
+          if (this.bihValid) this._confirmBallInHand();
         }
         return;
       }
@@ -449,8 +587,8 @@ class BilliardsGame {
         e.preventDefault();
         this.audio.unlock();
         this.keyCharging = true;
-        this.keyChargeDir = 1;
-        this.pullback = 0.06;
+        this.chargeDir = 1;
+        this.pullback = 0.05;
         this._updatePowerUi();
       }
     });
@@ -471,10 +609,24 @@ class BilliardsGame {
     });
   }
 
+  _confirmBallInHand() {
+    this.rules.ballInHand = false;
+    this.rules.behindHeadString = false;
+    this.bihTouchPointerId = null;
+    this.state = 'aim';
+    this.audio.playChalk();
+    this._autoFaceNearestLegalBall();
+    this._syncHud();
+  }
+
   _cancelPull() {
-    this.isPulling = false;
-    this.pullPointerId = null;
-    this.pullAnchorWorld = null;
+    this.mouseCharging = false;
+    this.mouseChargePointerId = null;
+    this.keyCharging = false;
+    this.sliderPulling = false;
+    this.sliderPointerId = null;
+    this.touchAimPointerId = null;
+    this.bihTouchPointerId = null;
     this.pullback = 0;
     this._updatePowerUi();
   }
@@ -740,15 +892,8 @@ class BilliardsGame {
       if (pad) {
         if (Math.abs(pad.axisX) > 0.18) mx += pad.axisX;
         if (Math.abs(pad.axisY) > 0.18) mz += pad.axisY;
-        if (pad.just('a')) {
-          if (this.bihValid) {
-            this.rules.ballInHand = false;
-            this.rules.behindHeadString = false;
-            this.state = 'aim';
-            this.audio.playChalk();
-            this._autoFaceNearestLegalBall();
-            this._syncHud();
-          }
+        if (pad.just('a') && this.bihValid) {
+          this._confirmBallInHand();
         }
       }
       if (mx !== 0 || mz !== 0) {
@@ -775,27 +920,29 @@ class BilliardsGame {
     if (this.keys.has('arrowright') || this.keys.has('d')) rot += 1;
     if (pad && Math.abs(pad.axisX) > 0.16) rot += pad.axisX;
 
-    if (rot !== 0 && !this.isPulling) {
+    if (rot !== 0 && !this.mouseCharging && !this.sliderPulling) {
       this.cueAngle = normalizeAngle(this.cueAngle + rot * rotSpeed * dt);
     }
 
-    // Spacebar / Gamepad A smooth charge oscillation
-    if (this.keyCharging || (pad && pad.held('a'))) {
-      if (!this.keyCharging && pad && pad.held('a')) {
+    // Unified PC Hold-to-Charge oscillation (Mouse Left-Click Hold, Spacebar, or Gamepad A)
+    const padHolding = Boolean(pad && pad.held('a'));
+    if (this.mouseCharging || this.keyCharging || padHolding) {
+      if (!this.keyCharging && !this.mouseCharging && padHolding) {
         this.keyCharging = true;
-        this.keyChargeDir = 1;
-        this.pullback = 0.06;
+        this.chargeDir = 1;
+        this.pullback = 0.05;
       }
-      this.pullback += this.keyChargeDir * dt * 0.95;
+      // Smooth controllable stroke speed (~1.15s to full break power; oscillates back gently past 100%)
+      this.pullback += this.chargeDir * dt * 0.86;
       if (this.pullback >= 1) {
         this.pullback = 1;
-        this.keyChargeDir = -1;
+        this.chargeDir = -1;
       } else if (this.pullback <= 0.05) {
         this.pullback = 0.05;
-        this.keyChargeDir = 1;
+        this.chargeDir = 1;
       }
       this._updatePowerUi();
-    } else if (this.keyCharging && (!pad || !pad.held('a')) && !this.keys.has(' ')) {
+    } else if (this.keyCharging && !padHolding && !this.keys.has(' ')) {
       const p = this.pullback;
       this.keyCharging = false;
       this.pullback = 0;
@@ -820,18 +967,43 @@ class BilliardsGame {
   }
 
   _updatePowerUi() {
-    if (!this.el.powerWrap || !this.el.powerFill || !this.el.powerPct) return;
     const pct = Math.round(this.pullback * 100);
-    const active = this.pullback > 0.01;
-    this.el.powerWrap.classList.toggle('active', active);
-    this.el.powerFill.style.width = `${pct}%`;
-    this.el.powerPct.textContent = `${pct}%`;
+
+    // Desktop bottom-center stroke bar (active during mouse/keyboard/AI charge, hidden while dragging left touch bar)
+    if (this.el.powerWrap && this.el.powerFill && this.el.powerPct) {
+      const showDesktopGauge = this.pullback > 0.01 && !this.sliderPulling;
+      this.el.powerWrap.classList.toggle('active', showDesktopGauge);
+      this.el.powerFill.style.width = `${pct}%`;
+      this.el.powerPct.textContent = `${pct}%`;
+    }
+
+    // Touch / iPad left-edge vertical cue power bar
+    if (this.el.touchCueBar && this.el.touchCueFill && this.el.touchCueHandle && this.el.touchCuePct) {
+      const trackH = this.el.touchCueTrack?.clientHeight || 200;
+      const maxTravel = Math.max(40, trackH - 36);
+      const offsetY = this.pullback * maxTravel;
+      this.el.touchCueFill.style.height = `${pct}%`;
+      this.el.touchCueHandle.style.transform = `translate(-50%, ${offsetY.toFixed(1)}px)`;
+
+      const canceling = this.sliderPulling && this.pullback < 0.06;
+      this.el.touchCueBar.classList.toggle('pulling', this.sliderPulling && !canceling);
+      this.el.touchCueBar.classList.toggle('canceling', canceling);
+
+      if (canceling) {
+        this.el.touchCuePct.textContent = 'CANCEL';
+      } else if (this.sliderPulling || this.pullback > 0.01) {
+        this.el.touchCuePct.textContent = `${pct}%`;
+      } else {
+        this.el.touchCuePct.textContent = 'PULL';
+      }
+    }
   }
 
   _updateSpinWidgetUi() {
     if (!this.el.spinDot || !this.el.spinLabel) return;
-    // Map [-1, 1] to pixel offsets inside 58px widget
-    const maxPx = 19;
+    // Scale dot travel cleanly whether 60px desktop or 76px iPad touch widget
+    const padSize = this.el.spinPad?.clientWidth || (this.isTouchMode ? 76 : 60);
+    const maxPx = padSize * 0.32;
     const px = this.spinX * maxPx;
     const py = -this.spinY * maxPx;
     this.el.spinDot.style.transform = `translate(${px.toFixed(1)}px, ${py.toFixed(1)}px)`;
@@ -896,19 +1068,45 @@ class BilliardsGame {
     this._renderBallTray(this.el.p1Tray, r.groups[0]);
     this._renderBallTray(this.el.p2Tray, r.groups[1]);
 
+    // Enable vertical touch cue bar only when human can shoot
+    const canHumanShoot = this.state === 'aim' && !r.isAiTurn() && !this.isDemo;
+    this.el.touchCueBar?.classList.toggle('disabled', !canHumanShoot);
+
+    // Show confirm button during Ball-in-Hand on touch / iPad
+    const showPlaceBtn = this.state === 'ball_in_hand' && !r.isAiTurn() && !this.isDemo && this.isTouchMode;
+    this.el.btnPlaceCue?.classList.toggle('hidden', !showPlaceBtn);
+
+    if (this.el.attractHint) {
+      this.el.attractHint.textContent = this.isTouchMode
+        ? 'DRAG TABLE TO AIM · PULL LEFT CUE BAR TO SHOOT · SLIDE UP TO CANCEL · SPIN BOTTOM-RIGHT'
+        : 'MOUSE AIM · HOLD CLICK / SPACE TO CHARGE & RELEASE · RIGHT-CLICK CANCEL · SPIN BOTTOM-RIGHT';
+    }
+
     if (this.el.hudStatus) {
       if (this.state === 'ball_in_hand') {
-        this.el.hudStatus.textContent = r.behindHeadString
-          ? `${r.playerNames[r.currentPlayer]} · PLACE CUE IN KITCHEN`
-          : `${r.playerNames[r.currentPlayer]} · BALL IN HAND — CLICK TO PLACE`;
+        if (this.isTouchMode) {
+          this.el.hudStatus.textContent = r.behindHeadString
+            ? `${r.playerNames[r.currentPlayer]} · DRAG CUE IN KITCHEN & TAP SET`
+            : `${r.playerNames[r.currentPlayer]} · DRAG CUE BALL & TAP SET`;
+        } else {
+          this.el.hudStatus.textContent = r.behindHeadString
+            ? `${r.playerNames[r.currentPlayer]} · PLACE CUE IN KITCHEN`
+            : `${r.playerNames[r.currentPlayer]} · BALL IN HAND — CLICK TO PLACE`;
+        }
       } else if (this.state === 'ai_thinking') {
         this.el.hudStatus.textContent = 'HOUSE AI SIGHTING SHOT...';
       } else if (this.state === 'simulating') {
         this.el.hudStatus.textContent = 'SHOT IN MOTION';
       } else if (this.state === 'aim') {
-        this.el.hudStatus.textContent = r.isBreakShot
-          ? `${r.playerNames[r.currentPlayer]} · BREAK SHOT — DRAG BACK & RELEASE`
-          : `${r.playerNames[r.currentPlayer]} · AIM & PULL BACK CUE TO SHOOT`;
+        if (this.isTouchMode) {
+          this.el.hudStatus.textContent = r.isBreakShot
+            ? `${r.playerNames[r.currentPlayer]} · BREAK — PULL LEFT CUE BAR`
+            : `${r.playerNames[r.currentPlayer]} · DRAG TO AIM · PULL LEFT BAR`;
+        } else {
+          this.el.hudStatus.textContent = r.isBreakShot
+            ? `${r.playerNames[r.currentPlayer]} · BREAK — HOLD CLICK / SPACE TO SHOOT`
+            : `${r.playerNames[r.currentPlayer]} · AIM & HOLD CLICK TO SHOOT`;
+        }
       } else {
         this.el.hudStatus.textContent = '8-BALL CHAMPIONSHIP · 9-FOOT TABLE';
       }
